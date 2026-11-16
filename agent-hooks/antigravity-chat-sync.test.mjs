@@ -152,3 +152,12 @@ test('inspector disconnect settles safely and leaves no success marker', async (
   assert.equal(await h.run(), false);
   assert.equal(h.closed(), 1);
 });
+
+test('antigravity-hook.sh and antigravity-chat-sync.mjs target /hook/antigravity with async shell handoff', () => {
+  const hookSh = fs.readFileSync(new URL('./antigravity-hook.sh', import.meta.url), 'utf8');
+  const syncMjs = fs.readFileSync(sourceUrl, 'utf8');
+  assert.ok(hookSh.includes('--hook-async'));
+  assert.ok(hookSh.includes('/hook/antigravity'));
+  assert.ok(syncMjs.includes("path: '/hook/antigravity'"));
+  assert.ok(!syncMjs.includes('ag-boot-${'));
+});

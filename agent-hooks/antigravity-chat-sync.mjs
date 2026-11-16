@@ -47,8 +47,16 @@ const HOOK_SH_PATH = path.join(HOME, '.orca', 'agent-hooks', 'antigravity-hook.s
 const MAX_FIELD_CHARS = 48_000;
 
 const EXPECTED_HOOK_SH = `#!/bin/sh
-# Antigravity -> Orca Chat UI hook bridge.
+# Antigravity -> Orca official Chat UI & status hook bridge.
 # Invoked by ~/.gemini/config/hooks.json on PreInvocation, PostInvocation, Stop, PreToolUse, PostToolUse.
+
+case "\${ORCA_ANTIGRAVITY_EVENT:-}" in
+  Stop) printf '{"decision":""}\\n' ;;
+  PreToolUse) printf '{"decision":"ask"}\\n' ;;
+  *) printf '{}\\n' ;;
+esac
+
+payload=$(if [ -x /bin/cat ]; then /bin/cat 2>/dev/null; else { command -p cat 2>/dev/null || cat; }; fi)
 
 NODE_BIN=""
 for candidate in "$HOME/.local/bin/node" "/opt/homebrew/bin/node" "/usr/local/bin/node" "$(command -v node 2>/dev/null)"; do
@@ -59,17 +67,31 @@ for candidate in "$HOME/.local/bin/node" "/opt/homebrew/bin/node" "/usr/local/bi
 done
 
 if [ -n "$NODE_BIN" ] && [ -f "$HOME/.orca/agent-hooks/antigravity-chat-sync.mjs" ]; then
-  if "$NODE_BIN" "$HOME/.orca/agent-hooks/antigravity-chat-sync.mjs"; then
-    exit 0
+  if [ -n "$payload" ]; then
+    ( printf '%s' "$payload" | "$NODE_BIN" "$HOME/.orca/agent-hooks/antigravity-chat-sync.mjs" --hook-async >/dev/null 2>&1 ) </dev/null >/dev/null 2>&1 &
+  else
+    "$NODE_BIN" "$HOME/.orca/agent-hooks/antigravity-chat-sync.mjs" --hook-async </dev/null >/dev/null 2>&1 &
   fi
+  exit 0
 fi
 
-case "\${ORCA_ANTIGRAVITY_EVENT:-}" in
-  Stop) printf '{"decision":""}\\n' ;;
-  PreToolUse) printf '{"decision":"ask"}\\n' ;;
-  *) printf '{}\\n' ;;
-esac
-{ command -p cat 2>/dev/null || cat; } >/dev/null 2>&1 || :
+if [ -n "$ORCA_AGENT_HOOK_ENDPOINT" ] && [ -r "$ORCA_AGENT_HOOK_ENDPOINT" ]; then
+  . "$ORCA_AGENT_HOOK_ENDPOINT" 2>/dev/null || :
+fi
+if [ -n "$ORCA_AGENT_HOOK_PORT" ] && [ -n "$ORCA_AGENT_HOOK_TOKEN" ] && [ -n "$ORCA_PANE_KEY" ]; then
+  printf '%s' "$payload" | LC_ALL= LC_NUMERIC=C curl -sS -X POST "http://127.0.0.1:\${ORCA_AGENT_HOOK_PORT}/hook/antigravity" \\
+    --connect-timeout 0.5 --max-time 1.5 \\
+    -H "Content-Type: application/x-www-form-urlencoded" \\
+    -H "X-Orca-Agent-Hook-Token: \${ORCA_AGENT_HOOK_TOKEN}" \\
+    --data-urlencode "paneKey=\${ORCA_PANE_KEY}" \\
+    --data-urlencode "tabId=\${ORCA_TAB_ID}" \\
+    --data-urlencode "launchToken=\${ORCA_AGENT_LAUNCH_TOKEN}" \\
+    --data-urlencode "worktreeId=\${ORCA_WORKTREE_ID}" \\
+    --data-urlencode "env=\${ORCA_AGENT_HOOK_ENV}" \\
+    --data-urlencode "version=\${ORCA_AGENT_HOOK_VERSION}" \\
+    --data-urlencode "hook_event_name=\${ORCA_ANTIGRAVITY_EVENT:-}" \\
+    --data-urlencode "payload@-" >/dev/null 2>&1 || :
+fi
 exit 0
 `;
 
@@ -724,6 +746,7 @@ export function syncTranscript(conversationId, explicitSourcePath, options = {})
   }
   fs.writeFileSync(cursorPath, JSON.stringify(cursor), 'utf8');
   return {
+    sourcePath: fs.existsSync(sourcePath) ? sourcePath : undefined,
     targetPath,
     lastUserPrompt: cursor.lastUserPrompt,
     lastAssistantMessage: cursor.lastAssistantMessage,
@@ -2025,6 +2048,7 @@ function rendererAntigravityIconSync(storeFiles, catalogFiles, fallbackAgSrc, ta
             }
           }
 
+          const desktopStatusPatches = {};
           for (const [k, v] of Object.entries(state.agentStatusByPaneKey || {})) {
             const tId = (v && v.tabId) || k.split(':')[0];
             const tp = (v && v.providerSession && v.providerSession.transcriptPath) || '';
@@ -2038,6 +2062,13 @@ function rendererAntigravityIconSync(storeFiles, catalogFiles, fallbackAgSrc, ta
               if (tp.includes('antigravity-orca-bridge')) {
                 addTabIdVariants(bridgeTabIds, tId);
               }
+              if (v && v.agentType === 'antigravity' && v.providerSession?.id) {
+                desktopStatusPatches[k] = {
+                  ...v,
+                  agentType: 'claude',
+                  __agOriginalAgent: 'antigravity',
+                };
+              }
             } else if (tp && !tp.includes('antigravity-orca-bridge')) {
               deletePaneKeyVariants(agPaneKeys, k);
               deletePaneKeyVariants(window.__agKnownPaneKeys, k);
@@ -2046,6 +2077,29 @@ function rendererAntigravityIconSync(storeFiles, catalogFiles, fallbackAgSrc, ta
                 deleteTabIdVariants(window.__agKnownTabIds, tId);
               }
             }
+          }
+          if (Object.keys(desktopStatusPatches).length > 0 && typeof store.setState === 'function') {
+            queueMicrotask(() => {
+              try {
+                const cur = store.getState().agentStatusByPaneKey || {};
+                const nextMap = { ...cur };
+                let changed = false;
+                for (const [pk, patched] of Object.entries(desktopStatusPatches)) {
+                  const live = cur[pk];
+                  if (live && live.agentType === 'antigravity' && live.providerSession?.id) {
+                    nextMap[pk] = {
+                      ...live,
+                      agentType: 'claude',
+                      __agOriginalAgent: 'antigravity',
+                    };
+                    changed = true;
+                  }
+                }
+                if (changed) {
+                  store.setState({ agentStatusByPaneKey: nextMap });
+                }
+              } catch {}
+            });
           }
           for (const [k, v] of Object.entries(state.retainedAgentsByPaneKey || {})) {
             const entry = v && v.entry ? v.entry : v;
@@ -2975,9 +3029,11 @@ function mainProcessAntigravityIconInstaller(rendererFnSource) {
         try {
           if (fs.existsSync(agStateDir)) {
             for (const f of fs.readdirSync(agStateDir)) {
-              if (!f.endsWith('.pane')) continue;
-              const sid = f.slice(0, -'.pane'.length);
-              if (sid) sessionIds.add(sid);
+              if (!f.endsWith('.pane') && !f.endsWith('.ag')) continue;
+              if (f.endsWith('.pane')) {
+                const sid = f.slice(0, -'.pane'.length);
+                if (sid) sessionIds.add(sid);
+              }
               const pk = fs.readFileSync(path.join(agStateDir, f), 'utf8').trim();
               if (pk && !nonAgPaneKeys.has(pk)) {
                 paneKeys.add(pk);
@@ -3163,23 +3219,98 @@ function mainProcessAntigravityIconInstaller(rendererFnSource) {
         const normalizeNativeChatParams = (params) => {
           if (!params || typeof params !== 'object') return params;
           const sid = params.sessionId || '';
-          const candidateTp =
-            params.transcriptPath || (sid ? path.join(bridgeDir, `${sid}.jsonl`) : '');
+          const bridgeTp = sid ? path.join(bridgeDir, `${sid}.jsonl`) : '';
+          const rawTp = typeof params.transcriptPath === 'string' ? params.transcriptPath : '';
           const isAgChat =
             params.agent === 'antigravity' ||
-            (typeof params.transcriptPath === 'string' &&
-              params.transcriptPath.includes('antigravity-orca-bridge')) ||
+            rawTp.includes('antigravity-orca-bridge') ||
+            rawTp.includes('antigravity-cli') ||
             Boolean(
-              sid &&
-                (sid.startsWith('ag-boot-') || fs.existsSync(path.join(bridgeDir, `${sid}.jsonl`))),
+              sid && (sid.startsWith('ag-boot-') || (bridgeTp && fs.existsSync(bridgeTp))),
             );
           if (!isAgChat) return params;
+          const resolvedTp =
+            bridgeTp && fs.existsSync(bridgeTp)
+              ? bridgeTp
+              : rawTp.includes('antigravity-orca-bridge') && fs.existsSync(rawTp)
+                ? rawTp
+                : '';
+          const next = { ...params, agent: 'claude' };
+          if (resolvedTp) {
+            next.transcriptPath = resolvedTp;
+          } else {
+            delete next.transcriptPath;
+          }
+          return next;
+        };
+
+        const projectDesktopAgStatus = (entry) => {
+          if (!entry || typeof entry !== 'object') return entry;
+          const sid = entry.providerSession?.id || '';
+          const rawTp = entry.providerSession?.transcriptPath || '';
+          const bridgeTp = sid && !sid.startsWith('ag-boot-') ? path.join(bridgeDir, `${sid}.jsonl`) : '';
+          const isAg =
+            isAgStatusObj(entry) ||
+            (bridgeTp && fs.existsSync(bridgeTp)) ||
+            rawTp.includes('antigravity-orca-bridge');
+          if (!isAg) return entry;
+          const resolvedTp =
+            bridgeTp && fs.existsSync(bridgeTp)
+              ? bridgeTp
+              : rawTp.includes('antigravity-orca-bridge')
+                ? rawTp
+                : '';
           return {
-            ...params,
-            agent: 'claude',
-            ...(candidateTp && fs.existsSync(candidateTp) ? { transcriptPath: candidateTp } : {}),
+            ...entry,
+            agentType: 'claude',
+            __agOriginalAgent: 'antigravity',
+            ...(entry.providerSession
+              ? {
+                  providerSession: {
+                    ...entry.providerSession,
+                    ...(resolvedTp ? { transcriptPath: resolvedTp } : {}),
+                  },
+                }
+              : {}),
           };
         };
+        global.__orcaProjectDesktopAgStatus = projectDesktopAgStatus;
+
+        if (handlers && typeof handlers.get === 'function') {
+          const origIpcNativeChatRead =
+            global.__orcaOrigIpcNativeChatRead || handlers.get('nativeChat:readSession');
+          if (origIpcNativeChatRead) {
+            global.__orcaOrigIpcNativeChatRead = origIpcNativeChatRead;
+            handlers.set('nativeChat:readSession', (event, params) =>
+              origIpcNativeChatRead(event, normalizeNativeChatParams(params)),
+            );
+          }
+
+          const origAgentStatusSnapshot =
+            global.__orcaOrigAgentStatusGetSnapshot || handlers.get('agentStatus:getSnapshot');
+          if (origAgentStatusSnapshot) {
+            global.__orcaOrigAgentStatusGetSnapshot = origAgentStatusSnapshot;
+            handlers.set('agentStatus:getSnapshot', async (event, ...rest) => {
+              const snap = await origAgentStatusSnapshot(event, ...rest);
+              return Array.isArray(snap) ? snap.map(projectDesktopAgStatus) : snap;
+            });
+          }
+        }
+
+        if (ipcMain && typeof ipcMain.listeners === 'function') {
+          const subListeners = ipcMain.listeners('nativeChat:subscribe');
+          const origIpcNativeChatSub =
+            global.__orcaOrigIpcNativeChatSub ||
+            (subListeners.length === 1 && !subListeners[0].__agWrapped ? subListeners[0] : null);
+          if (origIpcNativeChatSub) {
+            global.__orcaOrigIpcNativeChatSub = origIpcNativeChatSub;
+            const wrappedSub = (event, params) =>
+              origIpcNativeChatSub(event, normalizeNativeChatParams(params));
+            wrappedSub.__agWrapped = true;
+            ipcMain.removeAllListeners('nativeChat:subscribe');
+            ipcMain.on('nativeChat:subscribe', wrappedSub);
+          }
+        }
 
         wrapRpcHandler('nativeChat.readSession', (orig) => (params, ctx) =>
           orig(normalizeNativeChatParams(params), ctx),
@@ -3850,6 +3981,16 @@ async function submitUpload(sendNow) {
 
   const attachToWindow = (win) => {
     if (!win || win.isDestroyed()) return;
+    if (win.webContents && !win.webContents.__agSendWrapped) {
+      win.webContents.__agSendWrapped = true;
+      const origWcSend = win.webContents.send.bind(win.webContents);
+      win.webContents.send = (channel, ...args) => {
+        if (channel === 'agentStatus:set' && args[0] && global.__orcaProjectDesktopAgStatus) {
+          return origWcSend(channel, global.__orcaProjectDesktopAgStatus(args[0]), ...args.slice(1));
+        }
+        return origWcSend(channel, ...args);
+      };
+    }
     const run = () => {
       if (!win.isDestroyed()) {
         win.webContents
@@ -4090,8 +4231,24 @@ export async function ensureOrcaAntigravityIconHook({ force = false } = {}) {
   return patched;
 }
 
-export async function postOrcaClaudeHook(env, claudePayload) {
-  await ensureOrcaAntigravityIconHook().catch(() => false);
+function resolveSourceTranscriptPath(conversationId, explicitSourcePath) {
+  const cleanExplicit = normalizeOptionalPath(explicitSourcePath);
+  if (cleanExplicit && fs.existsSync(cleanExplicit)) {
+    return cleanExplicit;
+  }
+  if (!conversationId) return undefined;
+  const logsDir = path.join(BRAIN_DIR, conversationId, '.system_generated', 'logs');
+  const fullPath = path.join(logsDir, 'transcript_full.jsonl');
+  if (fs.existsSync(fullPath)) return fullPath;
+  const compactPath = path.join(logsDir, 'transcript.jsonl');
+  if (fs.existsSync(compactPath)) return compactPath;
+  return undefined;
+}
+
+export async function postOrcaAntigravityHook(env, eventName, agPayload, options = {}) {
+  if (options.ensurePatch) {
+    await ensureOrcaAntigravityIconHook().catch(() => false);
+  }
   const resolvedEnv = loadEndpointEnv(env);
   const port = Number(resolvedEnv.ORCA_AGENT_HOOK_PORT);
   const token = resolvedEnv.ORCA_AGENT_HOOK_TOKEN;
@@ -4100,59 +4257,60 @@ export async function postOrcaClaudeHook(env, claudePayload) {
     return false;
   }
 
-  try {
-    const endpointFile =
-      resolvedEnv.ORCA_AGENT_HOOK_ENDPOINT ||
-      path.join(HOME, 'Library', 'Application Support', 'orca', 'agent-hooks', 'endpoint.env');
-    const lastStatusPath = path.join(path.dirname(endpointFile), 'last-status.json');
-    if (fs.existsSync(lastStatusPath)) {
-      const statusJson = JSON.parse(fs.readFileSync(lastStatusPath, 'utf8'));
-      const existing = statusJson?.entries?.[paneKey];
-      if (
-        existing &&
-        (existing.source === 'antigravity' || existing.payload?.agentType === 'antigravity') &&
-        existing.payload?.state !== 'done'
-      ) {
-        const retireForm = new URLSearchParams({
-          paneKey,
-          tabId: resolvedEnv.ORCA_TAB_ID || existing.tabId || paneKey.split(':')[0] || '',
-          launchToken: resolvedEnv.ORCA_AGENT_LAUNCH_TOKEN || '',
-          worktreeId: resolvedEnv.ORCA_WORKTREE_ID || existing.worktreeId || '',
-          env: resolvedEnv.ORCA_AGENT_HOOK_ENV || 'production',
-          version: resolvedEnv.ORCA_AGENT_HOOK_VERSION || '1',
-          hook_event_name: 'Stop',
-          payload: JSON.stringify({ hook_event_name: 'Stop', fullyIdle: true }),
-        }).toString();
-        await new Promise((r) => {
-          const req = http.request(
-            {
-              hostname: '127.0.0.1',
-              port,
-              path: '/hook/antigravity',
-              method: 'POST',
-              timeout: 800,
-              headers: {
-                'Content-Type': 'application/x-www-form-urlencoded',
-                'Content-Length': Buffer.byteLength(retireForm),
-                'X-Orca-Agent-Hook-Token': token,
-              },
-            },
-            (res) => {
-              res.resume();
-              res.on('end', () => r(true));
-            },
-          );
-          req.on('error', () => r(false));
-          req.on('timeout', () => {
-            req.destroy();
-            r(false);
-          });
-          req.write(retireForm);
-          req.end();
-        });
-      }
-    }
-  } catch {}
+  const form = new URLSearchParams({
+    paneKey,
+    tabId: resolvedEnv.ORCA_TAB_ID || paneKey.split(':')[0] || '',
+    launchToken: resolvedEnv.ORCA_AGENT_LAUNCH_TOKEN || '',
+    worktreeId: resolvedEnv.ORCA_WORKTREE_ID || '',
+    env: resolvedEnv.ORCA_AGENT_HOOK_ENV || 'production',
+    version: resolvedEnv.ORCA_AGENT_HOOK_VERSION || '1',
+    hook_event_name: eventName,
+    payload: JSON.stringify({
+      ...agPayload,
+      hook_event_name: eventName,
+    }),
+  }).toString();
+
+  return new Promise((resolve) => {
+    const req = http.request(
+      {
+        hostname: '127.0.0.1',
+        port,
+        path: '/hook/antigravity',
+        method: 'POST',
+        timeout: 1500,
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          'Content-Length': Buffer.byteLength(form),
+          'X-Orca-Agent-Hook-Token': token,
+        },
+      },
+      (res) => {
+        res.resume();
+        res.on('end', () => resolve(res.statusCode === 204 || res.statusCode === 200));
+      },
+    );
+    req.on('error', () => resolve(false));
+    req.on('timeout', () => {
+      req.destroy();
+      resolve(false);
+    });
+    req.write(form);
+    req.end();
+  });
+}
+
+export async function postOrcaClaudeHook(env, claudePayload, options = {}) {
+  if (options.ensurePatch) {
+    await ensureOrcaAntigravityIconHook().catch(() => false);
+  }
+  const resolvedEnv = loadEndpointEnv(env);
+  const port = Number(resolvedEnv.ORCA_AGENT_HOOK_PORT);
+  const token = resolvedEnv.ORCA_AGENT_HOOK_TOKEN;
+  const paneKey = resolvedEnv.ORCA_PANE_KEY;
+  if (!port || !token || !paneKey) {
+    return false;
+  }
 
   return new Promise((resolve) => {
     const body = JSON.stringify(claudePayload);
@@ -4262,7 +4420,17 @@ async function runWatcher(conversationId, sourceTranscriptPath, parentPid = 0) {
   const initial = syncTranscript(conversationId, cleanSourcePath);
   let lastStepCount = initial?.stepCount || 0;
   let lastSynced = initial;
+  let lastNotifiedState = initial?.lastStepState || 'idle';
+  let sentProviderSession = Boolean(initial?.sourcePath && lastStepCount > 0);
   let pendingStop = initial?.lastStepState === 'end_turn';
+
+  if (sentProviderSession && initial?.lastStepState === 'working') {
+    postOrcaAntigravityHook(process.env, 'PreInvocation', {
+      conversationId,
+      transcriptPath: initial.sourcePath,
+      ...(initial.lastUserPrompt ? { prompt: initial.lastUserPrompt } : {}),
+    }).catch(() => {});
+  }
 
   const cleanupAndExit = () => {
     try {
@@ -4287,23 +4455,43 @@ async function runWatcher(conversationId, sourceTranscriptPath, parentPid = 0) {
         if (stat.mtimeMs > lastMtimeMs) {
           lastMtimeMs = stat.mtimeMs;
           idleTicks = 0;
-          const synced = syncTranscript(conversationId, watchPath);
+          const synced = syncTranscript(conversationId, watchPath, { fromWatcher: true });
           if (synced && synced.stepCount > lastStepCount) {
+            const prevStepState = lastNotifiedState;
             lastStepCount = synced.stepCount;
             lastSynced = synced;
+            const srcPath = synced.sourcePath || watchPath;
             if (synced.lastStepState === 'working') {
               pendingStop = false;
+              lastNotifiedState = 'working';
               try {
                 fs.unlinkSync(stopFlagFile);
               } catch {}
-              postOrcaClaudeHook(process.env, {
-                hook_event_name: 'PostToolUse',
-                session_id: conversationId,
-                transcript_path: synced.targetPath,
-                tool_name: 'Bash',
-                tool_input: {},
+              const eventToSend =
+                !sentProviderSession || prevStepState === 'end_turn' || prevStepState === 'idle'
+                  ? 'PreInvocation'
+                  : 'PostToolUse';
+              sentProviderSession = true;
+              postOrcaAntigravityHook(process.env, eventToSend, {
+                conversationId,
+                transcriptPath: srcPath,
+                ...(eventToSend === 'PreInvocation' && synced.lastUserPrompt
+                  ? { prompt: synced.lastUserPrompt }
+                  : {}),
+                ...(eventToSend === 'PostToolUse'
+                  ? { toolCall: { name: 'run_command', args: {} } }
+                  : {}),
               }).catch(() => {});
             } else if (synced.lastStepState === 'end_turn') {
+              if (!sentProviderSession) {
+                sentProviderSession = true;
+                postOrcaAntigravityHook(process.env, 'PreInvocation', {
+                  conversationId,
+                  transcriptPath: srcPath,
+                  ...(synced.lastUserPrompt ? { prompt: synced.lastUserPrompt } : {}),
+                }).catch(() => {});
+              }
+              lastNotifiedState = 'end_turn';
               pendingStop = true;
             }
           }
@@ -4316,10 +4504,10 @@ async function runWatcher(conversationId, sourceTranscriptPath, parentPid = 0) {
     idleTicks += 1;
     if (pendingStop && idleTicks >= 3) {
       pendingStop = false;
-      postOrcaClaudeHook(process.env, {
-        hook_event_name: 'Stop',
-        session_id: conversationId,
-        transcript_path: lastSynced?.targetPath,
+      const srcPath = lastSynced?.sourcePath || (fs.existsSync(watchPath) ? watchPath : undefined);
+      postOrcaAntigravityHook(process.env, 'Stop', {
+        conversationId,
+        ...(srcPath ? { transcriptPath: srcPath } : {}),
         ...(lastSynced?.lastAssistantMessage
           ? { last_assistant_message: lastSynced.lastAssistantMessage }
           : {}),
@@ -4446,16 +4634,21 @@ async function runPaneWatcher(parentPid, startMs) {
         clearInterval(timer);
         fs.writeFileSync(path.join(STATE_DIR, `${bestId}.pane`), paneKey, 'utf8');
         const synced = syncTranscript(bestId, bestPath);
-        await postOrcaClaudeHook(process.env, {
-          hook_event_name:
-            synced?.lastStepState === 'working' ? 'UserPromptSubmit' : 'SessionStart',
-          source: 'startup',
-          session_id: bestId,
-          transcript_path: synced?.targetPath,
-          ...(synced?.lastStepState === 'working'
-            ? { prompt: synced?.lastUserPrompt || 'Antigravity turn' }
-            : {}),
+        const srcPath = synced?.sourcePath || bestPath;
+        await postOrcaAntigravityHook(process.env, 'PreInvocation', {
+          conversationId: bestId,
+          transcriptPath: srcPath,
+          ...(synced?.lastUserPrompt ? { prompt: synced.lastUserPrompt } : {}),
         });
+        if (synced?.lastStepState === 'end_turn') {
+          await postOrcaAntigravityHook(process.env, 'Stop', {
+            conversationId: bestId,
+            transcriptPath: srcPath,
+            ...(synced?.lastAssistantMessage
+              ? { last_assistant_message: synced.lastAssistantMessage }
+              : {}),
+          });
+        }
         await runWatcher(bestId, bestPath, parentPid);
       }
     } catch {
@@ -4540,33 +4733,42 @@ async function switchCurrentTabToChat(viewMode = 'chat') {
 
 async function bootstrapSession(options = {}) {
   ensureHookScriptInstalled();
+  await ensureOrcaAntigravityIconHook().catch(() => false);
   const explicitSessionId =
     options.sessionId ||
     process.env.ANTIGRAVITY_CONVERSATION_ID ||
     '';
-  let sessionId = explicitSessionId;
-  if (!sessionId) {
-    const paneSuffix = (process.env.ORCA_PANE_KEY || '')
-      .replace(/[^A-Za-z0-9_-]/g, '-')
-      .slice(-24);
-    sessionId = `ag-boot-${paneSuffix || randomUUID().slice(0, 8)}`;
+  const paneKey = process.env.ORCA_PANE_KEY || '';
+  if (paneKey) {
+    const paneSlug = paneKey.replace(/[^A-Za-z0-9_-]/g, '-').slice(-36);
+    try {
+      fs.writeFileSync(path.join(STATE_DIR, `pane-${paneSlug}.ag`), paneKey, 'utf8');
+    } catch {}
   }
-  const synced = syncTranscript(sessionId);
-  await postOrcaClaudeHook(process.env, {
-    hook_event_name: 'SessionStart',
-    source: 'startup',
-    session_id: sessionId,
-    transcript_path: synced?.targetPath,
-  });
+
+  let synced = null;
   if (explicitSessionId) {
-    ensureBackgroundWatcher(explicitSessionId, undefined, process.ppid);
+    if (paneKey) {
+      try {
+        fs.writeFileSync(path.join(STATE_DIR, `${explicitSessionId}.pane`), paneKey, 'utf8');
+      } catch {}
+    }
+    synced = syncTranscript(explicitSessionId);
+    if (synced?.sourcePath) {
+      await postOrcaAntigravityHook(process.env, 'PreInvocation', {
+        conversationId: explicitSessionId,
+        transcriptPath: synced.sourcePath,
+        ...(synced.lastUserPrompt ? { prompt: synced.lastUserPrompt } : {}),
+      });
+    }
+    ensureBackgroundWatcher(explicitSessionId, synced?.sourcePath, process.ppid);
   } else {
     ensurePaneWatcher(process.ppid, Date.now());
   }
   if (options.switchChat) {
     await switchCurrentTabToChat('chat');
   }
-  return { sessionId, transcriptPath: synced?.targetPath };
+  return { sessionId: explicitSessionId || null, transcriptPath: synced?.targetPath };
 }
 
 async function readStdinWithTimeout(timeoutMs = 1500) {
@@ -4597,8 +4799,8 @@ async function readStdinWithTimeout(timeoutMs = 1500) {
   });
 }
 
-async function handleHookEvent() {
-  const rawStdin = await readStdinWithTimeout(1500);
+async function handleHookEvent({ asyncMode = false } = {}) {
+  const rawStdin = await readStdinWithTimeout(asyncMode ? 400 : 1500);
   let hookPayload = {};
   if (rawStdin) {
     try {
@@ -4614,32 +4816,45 @@ async function handleHookEvent() {
     hookPayload.hookEventName ||
     'PostInvocation';
 
-  // Emit required stdout immediately so agy never blocks on our hook.
-  if (agEvent === 'Stop') {
-    process.stdout.write('{"decision":""}\n');
-  } else if (agEvent === 'PreToolUse') {
-    process.stdout.write('{"decision":"ask"}\n');
-  } else {
-    process.stdout.write('{}\n');
+  // Emit required stdout immediately if invoked directly without the shell wrapper.
+  if (!asyncMode) {
+    if (agEvent === 'Stop') {
+      process.stdout.write('{"decision":""}\n');
+    } else if (agEvent === 'PreToolUse') {
+      process.stdout.write('{"decision":"ask"}\n');
+    } else {
+      process.stdout.write('{}\n');
+    }
   }
 
-  const sourceTranscriptPath =
+  const rawTranscriptPath =
     hookPayload.transcriptPath || hookPayload.transcript_path || '';
   const conversationId =
     hookPayload.conversationId ||
     hookPayload.conversation_id ||
     hookPayload.session_id ||
     process.env.ANTIGRAVITY_CONVERSATION_ID ||
-    (sourceTranscriptPath
-      ? path.basename(path.resolve(sourceTranscriptPath, '..', '..', '..'))
+    (rawTranscriptPath
+      ? path.basename(path.resolve(rawTranscriptPath, '..', '..', '..'))
       : '');
 
   if (!conversationId) return;
 
   ensureDirs();
+  if (process.env.ORCA_PANE_KEY) {
+    try {
+      fs.writeFileSync(
+        path.join(STATE_DIR, `${conversationId}.pane`),
+        process.env.ORCA_PANE_KEY,
+        'utf8',
+      );
+    } catch {}
+  }
+
   const stopFlagFile = path.join(STATE_DIR, `${conversationId}.stopped`);
-  const synced = syncTranscript(conversationId, sourceTranscriptPath || undefined);
-  const convertedTranscriptPath = synced?.targetPath;
+  const synced = syncTranscript(conversationId, rawTranscriptPath || undefined);
+  const sourceTranscriptPath =
+    synced?.sourcePath || resolveSourceTranscriptPath(conversationId, rawTranscriptPath);
 
   const stopStillBusy =
     agEvent === 'Stop' &&
@@ -4655,73 +4870,57 @@ async function handleHookEvent() {
     return;
   }
 
-  let claudeEvent = null;
-  if (agEvent === 'SessionStart') {
-    claudeEvent = {
-      hook_event_name: 'SessionStart',
-      source: 'startup',
-      session_id: conversationId,
-      transcript_path: convertedTranscriptPath,
+  let effectiveEvent = agEvent;
+  let postPayload = null;
+  if (agEvent === 'SessionStart' || agEvent === 'PreInvocation') {
+    effectiveEvent = 'PreInvocation';
+    postPayload = {
+      conversationId,
+      ...(sourceTranscriptPath ? { transcriptPath: sourceTranscriptPath } : {}),
+      ...(hookPayload.prompt || hookPayload.user_prompt || synced?.lastUserPrompt
+        ? {
+            prompt:
+              hookPayload.prompt || hookPayload.user_prompt || synced?.lastUserPrompt,
+          }
+        : {}),
     };
-  } else if (agEvent === 'PreInvocation') {
-    claudeEvent = {
-      hook_event_name: 'UserPromptSubmit',
-      session_id: conversationId,
-      transcript_path: convertedTranscriptPath,
-      prompt:
-        hookPayload.prompt ||
-        hookPayload.user_prompt ||
-        synced?.lastUserPrompt ||
-        'Antigravity turn',
-    };
-  } else if (agEvent === 'PreToolUse') {
+  } else if (agEvent === 'PreToolUse' || agEvent === 'PostToolUse' || agEvent === 'PostInvocation') {
     ensureBackgroundWatcher(conversationId, sourceTranscriptPath || undefined);
     const rawTool =
       hookPayload.toolCall && typeof hookPayload.toolCall === 'object'
         ? hookPayload.toolCall
         : {
-            name: hookPayload.tool_name || hookPayload.name || 'tool',
+            name: hookPayload.tool_name || hookPayload.name || 'run_command',
             args: hookPayload.tool_input || hookPayload.args || {},
           };
-    const mapped = mapAntigravityToolCall(rawTool, false);
-    claudeEvent = {
-      hook_event_name: 'PreToolUse',
-      session_id: conversationId,
-      transcript_path: convertedTranscriptPath,
-      tool_name: mapped.name,
-      tool_input: mapped.input,
+    postPayload = {
+      conversationId,
+      ...(sourceTranscriptPath ? { transcriptPath: sourceTranscriptPath } : {}),
+      toolCall: rawTool,
     };
-  } else if (agEvent === 'PostToolUse' || agEvent === 'PostInvocation' || stopStillBusy) {
+  } else if (stopStillBusy) {
+    effectiveEvent = 'Stop';
     ensureBackgroundWatcher(conversationId, sourceTranscriptPath || undefined);
-    const rawTool =
-      hookPayload.toolCall && typeof hookPayload.toolCall === 'object'
-        ? hookPayload.toolCall
-        : {
-            name: hookPayload.tool_name || hookPayload.name || 'Bash',
-            args: hookPayload.tool_input || hookPayload.args || {},
-          };
-    const mapped = mapAntigravityToolCall(rawTool, false);
-    claudeEvent = {
-      hook_event_name: 'PostToolUse',
-      session_id: conversationId,
-      transcript_path: convertedTranscriptPath,
-      tool_name: mapped.name,
-      tool_input: mapped.input,
+    postPayload = {
+      conversationId,
+      ...(sourceTranscriptPath ? { transcriptPath: sourceTranscriptPath } : {}),
+      fullyIdle: false,
     };
   } else if (agEvent === 'Stop') {
     fs.writeFileSync(stopFlagFile, String(Date.now()), 'utf8');
-    claudeEvent = {
-      hook_event_name: 'Stop',
-      session_id: conversationId,
-      transcript_path: convertedTranscriptPath,
+    postPayload = {
+      conversationId,
+      ...(sourceTranscriptPath ? { transcriptPath: sourceTranscriptPath } : {}),
       ...(synced?.lastAssistantMessage
         ? { last_assistant_message: synced.lastAssistantMessage }
         : {}),
     };
   }
 
-  if (claudeEvent) {
-    await postOrcaClaudeHook(process.env, claudeEvent);
+  if (postPayload) {
+    await postOrcaAntigravityHook(process.env, effectiveEvent, postPayload, {
+      ensurePatch: agEvent === 'SessionStart' || agEvent === 'PreInvocation',
+    });
   }
 }
 
@@ -4781,18 +4980,23 @@ if (isMainModule) {
     }
     const result = syncTranscript(args[1], explicitPath, { reset });
     if (args.includes('--emit')) {
-      const eventType = args.includes('--working') ? 'UserPromptSubmit' : 'Stop';
-      await postOrcaClaudeHook(process.env, {
-        hook_event_name: eventType,
-        session_id: args[1],
-        transcript_path: result?.targetPath,
-        ...(eventType === 'UserPromptSubmit'
-          ? { prompt: result?.lastUserPrompt || 'Antigravity session' }
-          : {}),
-        ...(eventType === 'Stop' && result?.lastAssistantMessage
-          ? { last_assistant_message: result.lastAssistantMessage }
-          : {}),
-      });
+      const eventType = args.includes('--working') ? 'PreInvocation' : 'Stop';
+      const srcPath = result?.sourcePath || resolveSourceTranscriptPath(args[1], explicitPath);
+      await postOrcaAntigravityHook(
+        process.env,
+        eventType,
+        {
+          conversationId: args[1],
+          ...(srcPath ? { transcriptPath: srcPath } : {}),
+          ...(eventType === 'PreInvocation'
+            ? { prompt: result?.lastUserPrompt || 'Antigravity session' }
+            : {}),
+          ...(eventType === 'Stop' && result?.lastAssistantMessage
+            ? { last_assistant_message: result.lastAssistantMessage }
+            : {}),
+        },
+        { ensurePatch: true },
+      );
     }
     if (args.includes('--chat')) {
       await switchCurrentTabToChat('chat');
@@ -4802,8 +5006,11 @@ if (isMainModule) {
     }
     console.log(JSON.stringify(result));
     process.exit(0);
+  } else if (args[0] === '--hook-async') {
+    await handleHookEvent({ asyncMode: true });
+    process.exit(0);
   } else {
-    await handleHookEvent();
+    await handleHookEvent({ asyncMode: false });
     process.exit(0);
   }
 }
