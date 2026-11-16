@@ -7,6 +7,7 @@ members = [
     "crates/session-title",
     "crates/resume-home",
     "crates/orca-ghost-tabs",
+    "crates/limit-resume",
 ]
 
 [workspace.package]

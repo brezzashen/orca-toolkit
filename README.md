@@ -110,6 +110,7 @@ The first two patch the running Orca app, so an Orca update can break them: read
 | `automation/crates/resume-home` | `Cmd+Shift+T` reopen: resumes the closed tab's agent session under the account that owns it. |
 | [`automation/crates/orca-ghost-tabs`](automation/crates/orca-ghost-tabs/README.md) | Opt-in workaround for [orca#40683](https://github.com/stablyai/orca/issues/40683): drops a paired client's leftover mirror of a tab the host already closed. |
 | `automation/crates/session-title`, [`skills/session-title/`](skills/session-title/SKILL.md) | Names Claude Code / Codex sessions and their Orca tabs. |
+| [`automation/crates/limit-resume`](automation/crates/limit-resume/README.md) | Moves a Claude Code session that ran out of quota to another account in a new Orca tab, same conversation and cache; also cleans orphaned worktrees. |
 | [`statusline/`](statusline/README.md) | Claude Code status line: model, context, 5-hour and weekly quota bars; Codex `[tui]` line. |
 | `agent-hooks/` | Antigravity CLI → Orca Chat UI transcript bridge, and `orca-chat-image` to attach images to the Chat UI. |
 | `integrations/` | Orca status plugins for the pi agent and OpenCode. |
